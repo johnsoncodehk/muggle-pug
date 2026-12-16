@@ -26,7 +26,7 @@ const html = pieces.map(piece => typeof piece === 'string' ? piece : piece.text 
 
 - `pieces`: the HTML, as muggle-string pieces of the pug code, with no `source` and no data. A range without `text` keeps the pug code at `start`..`end`. A range with `text` is HTML that stands for its range: `"` for the `.` of `.foo`, or, as an empty range, a position, such as `<` at the start of a tag. A string, an end tag, stands for no range.
 - `ast`: the AST of pug-parser, with 1-based lines and columns of the pug code.
-- `error`: the first error of pug, with its `code`, `message`, `offset`, and 0-based `line` and `column`; `undefined` if there is none.
+- `error`: the first error of pug, or that of mixins that repeat too often, with its `code`, `message`, `offset`, and 0-based `line` and `column`; `undefined` if there is none.
 
 ## The HTML
 
@@ -39,7 +39,12 @@ The HTML is for tools, not what pug renders: an HTML parser reads it as the elem
   - The parentheses, the commas and the quotes of a name of an attribute list are spaces, and so is the `!` of `!=`, so that the name is the name.
   - A value that is one string or template literal is in quotes that are not in it: its own, or else `"`, or else `'`. With both in it, its `"` are `'`, so that the value ends where the literal does. The `\` of a line continuation in it is a space, so that the value as an expression of Vue has no invalid char.
   - A comment, `//-` too, is `<!--` for its `//` and `-->` at its end, for the directive comments of Vue, such as `@vue-ignore`.
-- Conditionals, loops, mixins and code add the markup inside them: every branch, once. Doctypes, includes, extends and filters add none.
+- Conditionals, loops and code add the markup inside them: every branch, once. Doctypes, includes, extends and filters add none.
+- A mixin adds its markup where it is called, as pug does, so that the code in it is in the scope of the call, such as that of a `v-for` around it. So the pieces do not follow the order of the pug code, and a range is in them once for each call.
+  - `block` is the block of the call. A block that the mixin does not use comes after the markup of the mixin, so that no markup is missing. The arguments and attributes of a call add nothing, as their values are pug's.
+  - A mixin that nothing calls adds its markup where it is defined.
+  - A call of a mixin inside itself, or of one that is not in the template, adds only its block.
+  - Mixins that call each other twice double the HTML with each mixin. So each call and `block` is replaced once, and then 10,000 times more in the whole template; what is beyond is left out, with the error `MUGGLE_PUG:MIXIN_REPEATS` at the first one.
 
 ## Errors
 

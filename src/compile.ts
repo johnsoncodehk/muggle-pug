@@ -1,13 +1,14 @@
 import type { Piece } from 'muggle-string';
 import lex from 'pug-lexer';
 import parse from 'pug-parser';
-import type { Attribute, Block, BlockComment, Comment, Node, Tag, Text } from './ast.js';
+import type { Attribute, Block, BlockComment, Comment, Mixin, MixinBlock, Node, Tag, Text } from './ast.js';
 
 export interface CompileResult {
 	/**
 	 * The HTML, as ranges of the template. A range without `text` keeps the template text at `start`..`end`; a range
 	 * with `text` is HTML that stands for `start`..`end`, such as `<` at the start of a tag, `>` at the end of its
-	 * head, or `"` in place of the `.` of a class literal. A string, an end tag, stands for no range.
+	 * head, or `"` in place of the `.` of a class literal. A string, an end tag, stands for no range. The ranges of a
+	 * mixin are where it is called, once for each call.
 	 */
 	pieces: Piece[];
 	/**
@@ -17,13 +18,17 @@ export interface CompileResult {
 	ast: Block;
 	/**
 	 * The first error that pug reports for the template. The lines it fails on are left empty, one at a time, until
-	 * pug accepts the rest, so `pieces` and `ast` still cover the other lines.
+	 * pug accepts the rest, so `pieces` and `ast` still cover the other lines. Without one, the error of mixins that
+	 * repeat more calls than `pieces` has.
 	 */
 	error: CompileError | undefined;
 }
 
 export interface CompileError {
-	/** pug's code, such as `PUG:NO_END_BRACKET`, or the code or name of another error that pug throws, such as `TypeError`. */
+	/**
+	 * pug's code, such as `PUG:NO_END_BRACKET`, the code or name of another error that pug throws, such as `TypeError`,
+	 * or `MUGGLE_PUG:MIXIN_REPEATS`.
+	 */
 	code: string;
 	/** pug's message, without its code frame. */
 	message: string;
@@ -49,8 +54,40 @@ interface Emitter {
 	lines: Lines;
 	/** The end of the source text that starts at an offset: of a text, an attribute, or the head of a tag. */
 	ends: Map<number, number>;
-	pieces: Piece[];
+	/** The HTML so far, with each mixin definition as itself where it is written. */
+	pieces: (Piece | Mixin)[];
+	/** The definition that a call by a name runs: as in pug the last one so far, or else the first one to come. */
+	mixins: Map<string, Mixin>;
+	/** The calls whose mixins are being emitted, the innermost last. */
+	calls: Call[];
+	/** The definitions that a call has emitted. */
+	called: Set<Mixin>;
+	/** The calls and `block`s that have been replaced by what they stand for. */
+	replaced: Set<Mixin | MixinBlock>;
+	repeats: Repeats;
 }
+
+interface Repeats {
+	/** How often a call or `block` has been replaced again. */
+	count: number;
+	/** The first one left out for `maxRepeats`. */
+	leftOut: Mixin | MixinBlock | undefined;
+}
+
+interface Call {
+	call: Mixin;
+	mixin: Mixin;
+	/** The end of the source text of the call, with its block once that is emitted. */
+	end: number;
+	/** Whether the mixin has emitted the block of the call. */
+	placed: boolean;
+}
+
+/**
+ * How often the calls and `block`s of a template can be replaced again, after the first time of each: mixins that
+ * call each other twice would double the HTML with each mixin. What is left out is an error of the template.
+ */
+const maxRepeats = 10_000;
 
 /** pug's error, with a 1-based line and column. */
 interface PugError {
@@ -62,9 +99,9 @@ interface PugError {
 
 /**
  * Compiles a pug template to HTML for tools, not as pug renders it: HTML that an HTML parser reads as the elements,
- * attributes, text and comments written in the template, each from the template text where it can be. Every markup
- * node is in the HTML once: conditionals, loops, mixins and code add the markup inside them without being evaluated,
- * and doctypes, includes, extends and filters add none.
+ * attributes, text and comments written in the template, each from the template text where it can be. Conditionals,
+ * loops and code add the markup inside them once, without being evaluated; a mixin adds its markup where it is called,
+ * or where it is defined if nothing calls it; doctypes, includes, extends and filters add none.
  *
  * pug is given the template without the indentation that all its lines share, as Vue gives a pug template to pug.
  */
@@ -111,6 +148,7 @@ export function compile(source: string): CompileResult {
 
 		const ends = new Map<number, number>();
 		let head = -1;
+		let hasMixins = false;
 		for (const token of tokens) {
 			const { start, end } = token.loc;
 			start.column += shifts[start.line - 1]!;
@@ -147,6 +185,10 @@ export function compile(source: string): CompileResult {
 					ends.set(startOffset, endOffset);
 					head = -1;
 					break;
+				case 'mixin':
+					hasMixins = true;
+					head = -1;
+					break;
 				default:
 					head = -1;
 			}
@@ -163,9 +205,72 @@ export function compile(source: string): CompileResult {
 			continue;
 		}
 
-		const emitter: Emitter = { source, lines, ends, pieces: [] };
+		const emitter: Emitter = {
+			source,
+			lines,
+			ends,
+			pieces: [],
+			mixins: new Map(),
+			calls: [],
+			called: new Set(),
+			replaced: new Set(),
+			repeats: { count: 0, leftOut: undefined },
+		};
+		const definitions: Mixin[] = [];
+		if (hasMixins) {
+			collectDefinitions(ast.nodes, definitions);
+			for (const mixin of definitions) {
+				if (!emitter.mixins.has(mixin.name)) {
+					emitter.mixins.set(mixin.name, mixin);
+				}
+			}
+		}
 		emitNodes(emitter, ast.nodes);
-		return { pieces: emitter.pieces, ast, error };
+		const pieces = hasMixins ? withUncalled(emitter, definitions) : emitter.pieces as Piece[];
+		const { leftOut } = emitter.repeats;
+		if (leftOut) {
+			const message = `The mixins repeat more than ${maxRepeats} calls and blocks. Those beyond are left out.`;
+			error ??= toCompileError(source, lines, { ...leftOut, code: 'MUGGLE_PUG:MIXIN_REPEATS', msg: message }, 0);
+		}
+		return { pieces, ast, error };
+	}
+}
+
+function collectDefinitions(nodes: Node[], definitions: Mixin[]) {
+	for (const node of nodes) {
+		if (node.type === 'Mixin' && !node.call) {
+			definitions.push(node);
+		}
+		collectDefinitions(childNodes(node), definitions);
+	}
+}
+
+/** The pieces of `emitter`, with the markup of each definition that no emitted call runs in the place of it. */
+function withUncalled(emitter: Emitter, definitions: Mixin[]) {
+	const uncalled = new Map<Mixin, Emitter['pieces']>();
+	for (const mixin of definitions) {
+		if (!emitter.called.has(mixin)) {
+			// what one definition replaces may be left out of the HTML, when a later one calls it
+			const own: Emitter = { ...emitter, pieces: [], calls: [{ call: mixin, mixin, end: -1, placed: true }], replaced: new Set() };
+			emitNodes(own, mixin.block!.nodes);
+			uncalled.set(mixin, own.pieces);
+		}
+	}
+	const pieces: Piece[] = [];
+	place(emitter.pieces);
+	return pieces;
+
+	function place(from: Emitter['pieces']) {
+		for (const piece of from) {
+			if (typeof piece === 'string' || !('type' in piece)) {
+				pieces.push(piece);
+			}
+			else if (!emitter.called.has(piece)) {
+				const own = uncalled.get(piece);
+				uncalled.delete(piece);
+				place(own ?? []);
+			}
+		}
 	}
 }
 
@@ -265,9 +370,6 @@ function emitNodes(emitter: Emitter, nodes: Node[]) {
 /** Emits the HTML of `node`, and returns the end of its source text, or -1 if it has no HTML. */
 function emitNode(emitter: Emitter, node: Node): number {
 	switch (node.type) {
-		case 'Block':
-		case 'NamedBlock':
-			return emitNodes(emitter, node.nodes);
 		case 'Tag':
 			return emitTag(emitter, node);
 		case 'Text':
@@ -275,24 +377,43 @@ function emitNode(emitter: Emitter, node: Node): number {
 		case 'Comment':
 		case 'BlockComment':
 			return emitComment(emitter, node);
+		case 'Mixin':
+			if (node.call) {
+				return emitCall(emitter, node);
+			}
+			emitter.mixins.set(node.name, node);
+			emitter.pieces.push(node);
+			return -1;
+		case 'MixinBlock':
+			emitMixinBlock(emitter, node);
+			return -1;
+		default:
+			return emitNodes(emitter, childNodes(node));
+	}
+}
+
+/** The nodes inside `node`, of every branch. */
+function childNodes(node: Node): Node[] {
+	switch (node.type) {
+		case 'Block':
+		case 'NamedBlock':
+			return node.nodes;
 		case 'Conditional':
-			return Math.max(
-				emitNodes(emitter, node.consequent.nodes),
-				node.alternate ? emitNode(emitter, node.alternate) : -1,
-			);
+			return node.alternate ? [node.consequent, node.alternate] : [node.consequent];
 		case 'Each':
-			return Math.max(
-				emitNodes(emitter, node.block.nodes),
-				node.alternate ? emitNodes(emitter, node.alternate.nodes) : -1,
-			);
+			return node.alternate ? [node.block, node.alternate] : [node.block];
+		case 'Tag':
 		case 'InterpolatedTag':
+		case 'BlockComment':
 		case 'Case':
 		case 'EachOf':
 		case 'While':
 		case 'When':
 		case 'Code':
 		case 'Mixin':
-			return node.block ? emitNodes(emitter, node.block.nodes) : -1;
+			return node.block ? node.block.nodes : [];
+		case 'Text':
+		case 'Comment':
 		case 'Doctype':
 		case 'MixinBlock':
 		case 'YieldBlock':
@@ -300,8 +421,53 @@ function emitNode(emitter: Emitter, node: Node): number {
 		case 'RawInclude':
 		case 'Extends':
 		case 'Filter':
-			return -1;
+			return [];
 	}
+}
+
+/**
+ * Emits the markup of the mixin that `call` runs, and returns the end of the source text of the call. A call of a
+ * mixin that is not in the template, or that is being emitted, has only the markup of its own block.
+ */
+function emitCall(emitter: Emitter, call: Mixin) {
+	const end = endAt(emitter, offsetAt(emitter.lines, call.line, call.column));
+	const mixin = emitter.mixins.get(call.name);
+	if (!mixin || emitter.calls.some(outer => outer.mixin === mixin) || !canReplace(emitter, call)) {
+		return Math.max(end, emitNodes(emitter, childNodes(call)));
+	}
+	emitter.called.add(mixin);
+	const inner: Call = { call, mixin, end, placed: false };
+	emitter.calls.push(inner);
+	emitNodes(emitter, mixin.block!.nodes);
+	emitter.calls.pop();
+	// pug drops a block that the mixin does not use, but it is markup of the template, as the one of an unknown mixin
+	return inner.placed ? inner.end : Math.max(end, emitNodes(emitter, childNodes(call)));
+}
+
+/** Emits the block of the innermost call, which is part of what is around that call. */
+function emitMixinBlock(emitter: Emitter, node: MixinBlock) {
+	const inner = emitter.calls.pop();
+	if (inner) {
+		if (inner.call.call && canReplace(emitter, node)) {
+			inner.placed = true;
+			inner.end = Math.max(inner.end, emitNodes(emitter, childNodes(inner.call)));
+		}
+		emitter.calls.push(inner);
+	}
+}
+
+/** Whether a call or `block` can be replaced by what it stands for: the first time always, see `maxRepeats`. */
+function canReplace(emitter: Emitter, node: Mixin | MixinBlock) {
+	if (emitter.replaced.has(node)) {
+		if (emitter.repeats.count === maxRepeats) {
+			emitter.repeats.leftOut ??= node;
+			return false;
+		}
+		emitter.repeats.count++;
+		return true;
+	}
+	emitter.replaced.add(node);
+	return true;
 }
 
 /** Emits an element, closed by `/>` without content, so that a void element needs no end tag. */
@@ -494,7 +660,7 @@ function keep({ pieces }: Emitter, start: number, end: number) {
 		return;
 	}
 	const last = pieces[pieces.length - 1];
-	if (typeof last === 'object' && last.text === undefined && last.end === start) {
+	if (typeof last === 'object' && !('type' in last) && last.text === undefined && last.end === start) {
 		last.end = end;
 	}
 	else {

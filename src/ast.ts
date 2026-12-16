@@ -96,13 +96,18 @@ export interface Each extends Parent<'Each'> {
 	alternate?: Block;
 }
 
+/** A definition of a mixin, or a call of one, whose block can be `null`. */
+export interface Mixin extends Parent<'Mixin', Block | null> {
+	name: string;
+	call: boolean;
+}
+
 export type InterpolatedTag = Parent<'InterpolatedTag'>;
 export type Case = Parent<'Case'>;
 export type EachOf = Parent<'EachOf'>;
 export type While = Parent<'While'>;
 export type When = Parent<'When', Block | undefined>;
 export type Code = Parent<'Code', Block | undefined>;
-export type Mixin = Parent<'Mixin', Block | null>;
 export type MixinBlock = Leaf<'MixinBlock'>;
 export type YieldBlock = Leaf<'YieldBlock'>;
 export type Include = Leaf<'Include'>;

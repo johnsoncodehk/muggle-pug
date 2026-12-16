@@ -316,3 +316,61 @@ describe('errors', () => {
 		expect(compile('')).toEqual({ pieces: [], ast: { type: 'Block', nodes: [], line: 0 }, error: undefined });
 	});
 });
+
+describe('mixins', () => {
+	it.each([
+		['at each call', 'mixin row\n  p {{ a }}\nul(v-for="a in b")\n  +row\n  +row', '<ul v-for="a in b" ><p>{{ a }}</p><p>{{ a }}</p></ul>'],
+		['before the definition', '+row\nmixin row\n  p a', '<p>a</p>'],
+		['the last definition so far', 'mixin m\n  i\n+m\nmixin m\n  b\n+m', '<i/><b/>'],
+		['a mixin in a mixin', 'mixin a\n  p\n    +b\nmixin b\n  i\n+a', '<p><i/></p>'],
+		['beside text', 'mixin m\n  | b\np a\n  +m\n  | c', '<p>abc</p>'],
+		['arguments and attributes', 'mixin m(a)\n  p x\n+m(1)(class="b")', '<p>x</p>'],
+		['a block', 'mixin card\n  p\n    block\n+card\n  i', '<p><i/></p>'],
+		['a block twice', 'mixin card\n  block\n  block\n+card\n  i', '<i/><i/>'],
+		['a block beside its default', 'mixin card\n  if block\n    block\n  else\n    b\n+card\n  i', '<i/><b/>'],
+		['a call in the block of a call of the same mixin', 'mixin m\n  p\n    block\n+m\n  +m\n    i', '<p><p><i/></p></p>'],
+		['a block handed on', 'mixin a\n  p\n    block\nmixin b\n  +a\n    u\n      block\n+b\n  i', '<p><u><i/></u></p>'],
+		['a block that the mixin does not use', 'mixin m\n  p\n+m\n  i', '<p/><i/>'],
+		['an unknown mixin', '+m\n  i', '<i/>'],
+		['a mixin that only pug can name', 'mixin m\n  p\n+#{m}\n  i', '<p/><i/>'],
+		['a mixin that calls itself', 'mixin tree\n  li\n    +tree\nul\n  +tree', '<ul><li></li></ul>'],
+		['mixins that call each other', 'mixin a\n  i\n  +b\nmixin b\n  b\n  +a\n+a', '<i/><b/>'],
+	])('adds the markup of a mixin where it is called: %s', (_, source, expected) => {
+		expect(html(source)).toBe(expected);
+	});
+
+	it.each([
+		['without a call', 'div\n  mixin m\n    p\n      block\n  i', '<div><p></p><i/></div>'],
+		['called only by a mixin that nothing calls', 'mixin b\n  i\nmixin a\n  p\n    +b', '<p><i/></p>'],
+		['called only by itself', 'mixin tree\n  li\n    +tree', '<li></li>'],
+		['that only call each other', 'mixin a\n  i\n  +b\nmixin b\n  b\n  +a', '<i/><b/>'],
+		['defined in another', 'mixin a\n  p\n  mixin b\n    i', '<p/><i/>'],
+	])('adds the markup of mixins where they are defined: %s', (_, source, expected) => {
+		expect(html(source)).toBe(expected);
+	});
+
+	it('ends an element with a call at the end of the call', () => {
+		const source = 'div\n  +card(1)\n    i x\nmixin card(a)\n  p\n    block\n  b long text';
+		const { pieces } = compile(source);
+		const end = source.indexOf('\nmixin');
+		expect(pieces.slice(pieces.lastIndexOf('</div>'))).toEqual(['</div>', { start: end, end }]);
+	});
+
+	it('calls every mixin, and one called a thousand times each time', () => {
+		const { pieces, error } = compile('mixin a\n  +b\nmixin b\n  i\n' + '+a\n'.repeat(1000));
+		expect(error).toBeUndefined();
+		expect(pieces.filter(piece => typeof piece === 'object' && piece.text === '/>').length).toBe(1000);
+	});
+
+	it.each([
+		['calls', (i: number) => `mixin m${i}\n  +m${i + 1}\n  +m${i + 1}\n`, '+m0'],
+		['blocks', (i: number) => `mixin m${i}\n  +m${i + 1}\n    block\n    block\n`, '+m0\n  i'],
+	])('ends with an error when mixins double the %s of each other', (_, mixin, call) => {
+		const source = Array.from({ length: 40 }, (_, i) => mixin(i)).join('') + `mixin m40\n  p\n  block\n${call}`;
+		const { pieces, error } = compile(source);
+		expect(error?.code).toBe('MUGGLE_PUG:MIXIN_REPEATS');
+		expect(source.slice(error!.offset)).toMatch(/^(\+m|block)/);
+		expect(html(source, pieces)).toContain('<p/>');
+		expect(pieces.length).toBeLessThan(100_000);
+	});
+});
