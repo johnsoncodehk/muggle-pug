@@ -1,6 +1,6 @@
 import { renderWithSourceMap, type Piece } from 'muggle-string';
 import { describe, expect, it } from 'vitest';
-import { compile } from '../src/index.js';
+import { compile, piecesAsWritten } from '../src/index.js';
 
 function html(source: string, pieces: Piece[] = compile(source).pieces) {
 	return pieces.map(piece => typeof piece === 'string' ? piece : piece.text ?? source.slice(piece.start, piece.end))
@@ -40,6 +40,13 @@ describe('the examples of the readme', () => {
 		expect(pieces).toContainEqual({ start: 8, end: 13 });
 		expect(html(pugCode, pieces)).toBe('<div class="foo">hello</div>');
 		expect([ast.nodes.length, error]).toEqual([1, undefined]);
+	});
+
+	it('the HTML as it is written', () => {
+		const source = 'mixin item\n  li\n    block\nul\n  +item\n    a\n  +item\n    b';
+		const compiled = compile(source);
+		expect(html(source, compiled.pieces)).toBe('<ul><li><a/></li><li><b/></li></ul>');
+		expect(html(source, piecesAsWritten(compiled))).toBe('<li></li><ul><a/><b/></ul>');
 	});
 
 	it('errors', () => {
@@ -313,7 +320,13 @@ describe('errors', () => {
 	});
 
 	it('are none for an empty template', () => {
-		expect(compile('')).toEqual({ pieces: [], ast: { type: 'Block', nodes: [], line: 0 }, error: undefined });
+		expect(compile('')).toEqual({
+			source: '',
+			ast: { type: 'Block', nodes: [], line: 0 },
+			ends: new Map(),
+			pieces: [],
+			error: undefined,
+		});
 	});
 });
 
@@ -389,5 +402,39 @@ describe('mixins', () => {
 		expect(source.slice(error!.offset)).toMatch(/^(\+m|block)/);
 		expect(html(source, pieces)).toContain('<p/>');
 		expect(pieces.length).toBeLessThan(100_000);
+	});
+});
+
+describe('pieces as written', () => {
+	it.each([
+		['a call before the definition', '+m\n  i\nmixin m\n  p a\n  block\n+m\n  b', '<i/><p>a</p><b/>'],
+		['definitions of one name', 'mixin m\n  i\n+m\nmixin m\n  b\n+m', '<i/><b/>'],
+		['a definition in a definition', 'mixin a\n  p\n  mixin b\n    i\n  +b\n+a\n+a', '<p/><i/>'],
+		['a definition in an element', 'div\n  mixin m\n    p a\n  +m\n    b\n  +m', '<div><p>a</p><b/></div>'],
+		['a call that is not a mixin', '+m\n  i\n+#{m}\n  b', '<i/><b/>'],
+		['an indented template with an error', '\tmixin m\n\t\tp a\n\tp(cl\n\t+m\n\t+m\n\ti', '<p>a</p><i/>'],
+	])('has each range once, in the order of the template: %s', (_, source, expected) => {
+		const pieces = piecesAsWritten(compile(source));
+		expect(html(source, pieces)).toBe(expected);
+		let last = 0;
+		for (const piece of pieces) {
+			if (typeof piece === 'object' && piece.text === undefined && piece.start < piece.end) {
+				expect(piece.start).toBeGreaterThanOrEqual(last);
+				last = piece.end;
+			}
+		}
+	});
+
+	it('has all of a template whose mixins repeat too often', () => {
+		const mixins = Array.from({ length: 40 }, (_, i) => `mixin m${i}\n  +m${i + 1}\n    i\n  +m${i + 1}\n    b\n`);
+		const source = mixins.join('') + '+m0';
+		const compiled = compile(source);
+		expect(compiled.error?.code).toBe('MUGGLE_PUG:MIXIN_REPEATS');
+		expect(html(source, piecesAsWritten(compiled))).toBe('<i/><b/>'.repeat(40));
+	});
+
+	it('is the same as `pieces` without a call of a mixin', () => {
+		const compiled = compile('div.a(b="c") d\n  if e\n    // f\n  mixin g\n    p h\n  +i\n    j');
+		expect(piecesAsWritten(compiled)).toEqual(compiled.pieces);
 	});
 });

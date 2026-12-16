@@ -26,7 +26,21 @@ const html = pieces.map(piece => typeof piece === 'string' ? piece : piece.text 
 
 - `pieces`: the HTML, as muggle-string pieces of the pug code, with no `source` and no data. A range without `text` keeps the pug code at `start`..`end`. A range with `text` is HTML that stands for its range: `"` for the `.` of `.foo`, or, as an empty range, a position, such as `<` at the start of a tag. A string, an end tag, stands for no range.
 - `ast`: the AST of pug-parser, with 1-based lines and columns of the pug code.
+- `source` and `ends`: the pug code, and the offsets where its texts, attributes and heads of tags, mixins and calls end, by the offset where each starts; the AST has no ends.
 - `error`: the first error of pug, or that of mixins that repeat too often, with its `code`, `message`, `offset`, and 0-based `line` and `column`; `undefined` if there is none.
+
+### The HTML as it is written
+
+In `pieces` a mixin is where it is called, once for each call, as a type checker needs it. What is about the pug code itself, such as its links, its symbols or a scan of its tags, needs each range once, in the order of the pug code. `piecesAsWritten` makes those pieces of the result of `compile`, without parsing again:
+
+```ts
+import { compile, piecesAsWritten } from 'muggle-pug';
+
+const compiled = compile('mixin item\n  li\n    block\nul\n  +item\n    a\n  +item\n    b');
+// the HTML of compiled.pieces: '<ul><li><a/></li><li><b/></li></ul>'
+const pieces = piecesAsWritten(compiled);
+// its HTML: '<li></li><ul><a/><b/></ul>'
+```
 
 ## The HTML
 
@@ -43,6 +57,7 @@ The HTML is for tools, not what pug renders: an HTML parser reads it as the elem
 - A mixin adds its markup where it is called, as pug does, so that the code in it is in the scope of the call, such as that of a `v-for` around it. So the pieces do not follow the order of the pug code, and a range is in them once for each call.
   - `block` is the block of the call. A block that the mixin does not use comes after the markup of the mixin, so that no markup is missing. The arguments and attributes of a call add nothing, as their values are pug's.
   - A mixin that nothing calls adds its markup where it is defined.
+  - An element ends at the end of all that is written in it, with the calls and the definitions, wherever their markup is.
   - A call of a mixin inside itself, or of one that is not in the template, adds only its block.
   - Mixins that call each other twice double the HTML with each mixin. So each call and `block` is replaced once, and then 10,000 times more in the whole template; what is beyond is left out, with the error `MUGGLE_PUG:MIXIN_REPEATS` at the first one.
 

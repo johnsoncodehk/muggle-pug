@@ -3,25 +3,36 @@ import lex from 'pug-lexer';
 import parse from 'pug-parser';
 import type { Attribute, Block, BlockComment, Comment, Mixin, MixinBlock, Node, Tag, Text } from './ast.js';
 
-export interface CompileResult {
+export interface CompileResult extends Template {
 	/**
 	 * The HTML, as ranges of the template. A range without `text` keeps the template text at `start`..`end`; a range
 	 * with `text` is HTML that stands for `start`..`end`, such as `<` at the start of a tag, `>` at the end of its
 	 * head, or `"` in place of the `.` of a class literal. A string, an end tag, stands for no range. The ranges of a
-	 * mixin are where it is called, once for each call.
+	 * mixin are where it is called, once for each call; `piecesAsWritten` has them once, where they are written.
 	 */
 	pieces: Piece[];
-	/**
-	 * The AST of pug-parser for the template, with the lines that pug fails on left empty (see `error`). Lines and
-	 * columns are pug's: 1-based, in the template as given.
-	 */
-	ast: Block;
 	/**
 	 * The first error that pug reports for the template. The lines it fails on are left empty, one at a time, until
 	 * pug accepts the rest, so `pieces` and `ast` still cover the other lines. Without one, the error of mixins that
 	 * repeat more calls than `pieces` has.
 	 */
 	error: CompileError | undefined;
+}
+
+/** A template that pug has parsed, as plain data. */
+export interface Template {
+	/** The template as given. */
+	source: string;
+	/**
+	 * The AST of pug-parser for the template, with the lines that pug fails on left empty (see the `error` of `compile`). Lines and
+	 * columns are pug's: 1-based, in the template as given.
+	 */
+	ast: Block;
+	/**
+	 * The end of the source text that starts at an offset, which the AST does not have: of a text, an attribute, or the
+	 * head of a tag, a mixin or a call.
+	 */
+	ends: Map<number, number>;
 }
 
 export interface CompileError {
@@ -49,11 +60,8 @@ interface Lines {
 	indents: number[];
 }
 
-interface Emitter {
-	source: string;
+interface Emitter extends Pick<Template, 'source' | 'ends'> {
 	lines: Lines;
-	/** The end of the source text that starts at an offset: of a text, an attribute, or the head of a tag or mixin. */
-	ends: Map<number, number>;
 	/** The HTML so far, with each mixin definition as itself where it is written if there are `runs`. */
 	pieces: (Piece | Mixin)[];
 	/** What the calls run, to emit mixins where they are called; without it, mixins are emitted where they are written. */
@@ -233,8 +241,19 @@ export function compile(source: string): CompileResult {
 			const message = `The mixins repeat more than ${maxRepeats} calls and blocks. Those beyond are left out.`;
 			error ??= toCompileError(source, lines, { ...leftOut, code: 'MUGGLE_PUG:MIXIN_REPEATS', msg: message }, 0);
 		}
-		return { pieces, ast, error };
+		return { source, ast, ends, pieces, error };
 	}
+}
+
+/**
+ * The HTML of a template that `compile` has parsed, for what is about the pug code itself, such as its links or its
+ * symbols: as `pieces`, but with a mixin where it is defined and the block of a call where the call is. So each range
+ * is there once, in the order of the template, however often a mixin is called.
+ */
+export function piecesAsWritten({ source, ast, ends }: Template): Piece[] {
+	const pieces: Piece[] = [];
+	emitNodes({ source, lines: scanLines(source), ends, pieces, runs: undefined }, ast.nodes);
+	return pieces;
 }
 
 function collectDefinitions(written: Emitter, nodes: Node[], runs: Runs) {
