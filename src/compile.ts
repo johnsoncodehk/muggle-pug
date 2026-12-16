@@ -52,10 +52,17 @@ interface Lines {
 interface Emitter {
 	source: string;
 	lines: Lines;
-	/** The end of the source text that starts at an offset: of a text, an attribute, or the head of a tag. */
+	/** The end of the source text that starts at an offset: of a text, an attribute, or the head of a tag or mixin. */
 	ends: Map<number, number>;
-	/** The HTML so far, with each mixin definition as itself where it is written. */
+	/** The HTML so far, with each mixin definition as itself where it is written if there are `runs`. */
 	pieces: (Piece | Mixin)[];
+	/** What the calls run, to emit mixins where they are called; without it, mixins are emitted where they are written. */
+	runs: Runs | undefined;
+}
+
+interface Runs {
+	/** The end of the source text of each definition. */
+	definitionEnds: Map<Mixin, number>;
 	/** The definition that a call by a name runs: as in pug the last one so far, or else the first one to come. */
 	mixins: Map<string, Mixin>;
 	/** The calls whose mixins are being emitted, the innermost last. */
@@ -187,6 +194,7 @@ export function compile(source: string): CompileResult {
 					break;
 				case 'mixin':
 					hasMixins = true;
+					ends.set(startOffset, endOffset);
 					head = -1;
 					break;
 				default:
@@ -205,29 +213,22 @@ export function compile(source: string): CompileResult {
 			continue;
 		}
 
-		const emitter: Emitter = {
-			source,
-			lines,
-			ends,
-			pieces: [],
+		const written: Emitter = { source, lines, ends, pieces: [], runs: undefined };
+		const runs: Runs = {
+			definitionEnds: new Map(),
 			mixins: new Map(),
 			calls: [],
 			called: new Set(),
 			replaced: new Set(),
 			repeats: { count: 0, leftOut: undefined },
 		};
-		const definitions: Mixin[] = [];
 		if (hasMixins) {
-			collectDefinitions(ast.nodes, definitions);
-			for (const mixin of definitions) {
-				if (!emitter.mixins.has(mixin.name)) {
-					emitter.mixins.set(mixin.name, mixin);
-				}
-			}
+			collectDefinitions(written, ast.nodes, runs);
 		}
+		const emitter: Emitter = { ...written, pieces: [], runs };
 		emitNodes(emitter, ast.nodes);
-		const pieces = hasMixins ? withUncalled(emitter, definitions) : emitter.pieces as Piece[];
-		const { leftOut } = emitter.repeats;
+		const pieces = hasMixins ? withUncalled(emitter, runs) : emitter.pieces as Piece[];
+		const { leftOut } = runs.repeats;
 		if (leftOut) {
 			const message = `The mixins repeat more than ${maxRepeats} calls and blocks. Those beyond are left out.`;
 			error ??= toCompileError(source, lines, { ...leftOut, code: 'MUGGLE_PUG:MIXIN_REPEATS', msg: message }, 0);
@@ -236,22 +237,26 @@ export function compile(source: string): CompileResult {
 	}
 }
 
-function collectDefinitions(nodes: Node[], definitions: Mixin[]) {
+function collectDefinitions(written: Emitter, nodes: Node[], runs: Runs) {
 	for (const node of nodes) {
 		if (node.type === 'Mixin' && !node.call) {
-			definitions.push(node);
+			runs.definitionEnds.set(node, emitNode({ ...written, pieces: [] }, node));
+			if (!runs.mixins.has(node.name)) {
+				runs.mixins.set(node.name, node);
+			}
 		}
-		collectDefinitions(childNodes(node), definitions);
+		collectDefinitions(written, childNodes(node), runs);
 	}
 }
 
 /** The pieces of `emitter`, with the markup of each definition that no emitted call runs in the place of it. */
-function withUncalled(emitter: Emitter, definitions: Mixin[]) {
+function withUncalled(emitter: Emitter, runs: Runs) {
 	const uncalled = new Map<Mixin, Emitter['pieces']>();
-	for (const mixin of definitions) {
-		if (!emitter.called.has(mixin)) {
+	for (const mixin of runs.definitionEnds.keys()) {
+		if (!runs.called.has(mixin)) {
 			// what one definition replaces may be left out of the HTML, when a later one calls it
-			const own: Emitter = { ...emitter, pieces: [], calls: [{ call: mixin, mixin, end: -1, placed: true }], replaced: new Set() };
+			const calls = [{ call: mixin, mixin, end: -1, placed: true }];
+			const own: Emitter = { ...emitter, pieces: [], runs: { ...runs, calls, replaced: new Set() } };
 			emitNodes(own, mixin.block!.nodes);
 			uncalled.set(mixin, own.pieces);
 		}
@@ -265,7 +270,7 @@ function withUncalled(emitter: Emitter, definitions: Mixin[]) {
 			if (typeof piece === 'string' || !('type' in piece)) {
 				pieces.push(piece);
 			}
-			else if (!emitter.called.has(piece)) {
+			else if (!runs.called.has(piece)) {
 				const own = uncalled.get(piece);
 				uncalled.delete(piece);
 				place(own ?? []);
@@ -378,15 +383,8 @@ function emitNode(emitter: Emitter, node: Node): number {
 		case 'BlockComment':
 			return emitComment(emitter, node);
 		case 'Mixin':
-			if (node.call) {
-				return emitCall(emitter, node);
-			}
-			emitter.mixins.set(node.name, node);
-			emitter.pieces.push(node);
-			return -1;
 		case 'MixinBlock':
-			emitMixinBlock(emitter, node);
-			return -1;
+			return emitter.runs ? emitRun(emitter, emitter.runs, node) : emitWritten(emitter, node);
 		default:
 			return emitNodes(emitter, childNodes(node));
 	}
@@ -425,48 +423,71 @@ function childNodes(node: Node): Node[] {
 	}
 }
 
+/** Emits the markup of a definition, or of the block of a call, where it is written. */
+function emitWritten(emitter: Emitter, node: Mixin | MixinBlock) {
+	if (node.type === 'MixinBlock') {
+		return -1;
+	}
+	const end = endAt(emitter, offsetAt(emitter.lines, node.line, node.column));
+	return Math.max(end, emitNodes(emitter, childNodes(node)));
+}
+
+/** Emits what a call or `block` stands for, or a definition as itself. */
+function emitRun(emitter: Emitter, runs: Runs, node: Mixin | MixinBlock) {
+	if (node.type === 'MixinBlock') {
+		emitMixinBlock(emitter, runs, node);
+		return -1;
+	}
+	if (node.call) {
+		return emitCall(emitter, runs, node);
+	}
+	runs.mixins.set(node.name, node);
+	emitter.pieces.push(node);
+	return runs.definitionEnds.get(node)!;
+}
+
 /**
  * Emits the markup of the mixin that `call` runs, and returns the end of the source text of the call. A call of a
  * mixin that is not in the template, or that is being emitted, has only the markup of its own block.
  */
-function emitCall(emitter: Emitter, call: Mixin) {
-	const end = endAt(emitter, offsetAt(emitter.lines, call.line, call.column));
-	const mixin = emitter.mixins.get(call.name);
-	if (!mixin || emitter.calls.some(outer => outer.mixin === mixin) || !canReplace(emitter, call)) {
-		return Math.max(end, emitNodes(emitter, childNodes(call)));
+function emitCall(emitter: Emitter, runs: Runs, call: Mixin) {
+	const mixin = runs.mixins.get(call.name);
+	if (!mixin || runs.calls.some(outer => outer.mixin === mixin) || !canReplace(runs, call)) {
+		return emitWritten(emitter, call);
 	}
-	emitter.called.add(mixin);
+	runs.called.add(mixin);
+	const end = endAt(emitter, offsetAt(emitter.lines, call.line, call.column));
 	const inner: Call = { call, mixin, end, placed: false };
-	emitter.calls.push(inner);
+	runs.calls.push(inner);
 	emitNodes(emitter, mixin.block!.nodes);
-	emitter.calls.pop();
+	runs.calls.pop();
 	// pug drops a block that the mixin does not use, but it is markup of the template, as the one of an unknown mixin
-	return inner.placed ? inner.end : Math.max(end, emitNodes(emitter, childNodes(call)));
+	return inner.placed ? inner.end : emitWritten(emitter, call);
 }
 
 /** Emits the block of the innermost call, which is part of what is around that call. */
-function emitMixinBlock(emitter: Emitter, node: MixinBlock) {
-	const inner = emitter.calls.pop();
+function emitMixinBlock(emitter: Emitter, runs: Runs, node: MixinBlock) {
+	const inner = runs.calls.pop();
 	if (inner) {
-		if (inner.call.call && canReplace(emitter, node)) {
+		if (inner.call.call && canReplace(runs, node)) {
 			inner.placed = true;
 			inner.end = Math.max(inner.end, emitNodes(emitter, childNodes(inner.call)));
 		}
-		emitter.calls.push(inner);
+		runs.calls.push(inner);
 	}
 }
 
 /** Whether a call or `block` can be replaced by what it stands for: the first time always, see `maxRepeats`. */
-function canReplace(emitter: Emitter, node: Mixin | MixinBlock) {
-	if (emitter.replaced.has(node)) {
-		if (emitter.repeats.count === maxRepeats) {
-			emitter.repeats.leftOut ??= node;
+function canReplace({ replaced, repeats }: Runs, node: Mixin | MixinBlock) {
+	if (replaced.has(node)) {
+		if (repeats.count === maxRepeats) {
+			repeats.leftOut ??= node;
 			return false;
 		}
-		emitter.repeats.count++;
+		repeats.count++;
 		return true;
 	}
-	emitter.replaced.add(node);
+	replaced.add(node);
 	return true;
 }
 

@@ -356,6 +356,23 @@ describe('mixins', () => {
 		expect(pieces.slice(pieces.lastIndexOf('</div>'))).toEqual(['</div>', { start: end, end }]);
 	});
 
+	it.each([
+		['in an element', 'div\n  mixin m\n    p a', '</div>'],
+		['after the other nodes of it', 'div\n  i\n  mixin m\n    p a', '</div>'],
+		['in an `if`', 'div\n  if x\n    mixin m\n      p a', '</div>'],
+		['in an `each`', 'div\n  each x in y\n    mixin m\n      p a', '</div>'],
+		['in another definition', 'div\n  mixin n\n    mixin m\n      p a', '</div>'],
+		['in the block of a call', 'mixin n\n  block\ndiv\n  +n\n    mixin m\n      p a', '</div>'],
+		['with only a block', 'div\n  mixin m(a)\n    block', '</div>', 'block'],
+	])('ends an element at the end of a definition %s', (_, source, tag, after = '') => {
+		const end = source.length - (after && `\n    ${after}`.length);
+		for (const call of ['', '\n+m']) {
+			const { pieces } = compile(source + call);
+			const at = pieces.lastIndexOf(tag);
+			expect(pieces.slice(at, at + 2)).toEqual([tag, { start: end, end }]);
+		}
+	});
+
 	it('calls every mixin, and one called a thousand times each time', () => {
 		const { pieces, error } = compile('mixin a\n  +b\nmixin b\n  i\n' + '+a\n'.repeat(1000));
 		expect(error).toBeUndefined();
